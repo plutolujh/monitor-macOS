@@ -329,6 +329,10 @@ URL="${SERVER%/}/agent/$ARCH"
 # leaves nothing behind, and a concurrent one cannot remove what this one
 # staged.
 install -d -m 0755 "$ROOT"
+# The launchd job's directory may not exist yet on a machine that has never run
+# a user agent; the staged plist is written into it, so it is created here
+# rather than failing later at the staging step.
+[ "$OS" != Darwin ] || install -d -m 0755 "$(dirname "$UNIT_FILE")"
 # A run killed outright leaves its staging behind: a directory holding a whole
 # binary, and a service definition beside the final one. Those untouched for a
 # day belong to no live run.
@@ -512,26 +516,32 @@ ENV
 
 # Generate run.sh wrapper for launchd (reads env and execs the binary with args).
 # It is staged alongside agent.env so the atomic mv at the end installs both.
-cat >"$STAGE/run.sh" <<'RUN'
+#
+# The paths are written out absolute rather than derived from $HOME at run
+# time: launchd starts a job with a minimal environment, and a HOME that is
+# absent or different would send the agent looking for its token elsewhere.
+# The unquoted heredoc expands $ROOT here and leaves the rest for the shell
+# that runs the job.
+cat >"$STAGE/run.sh" <<RUN
 #!/bin/sh
 # Loads the node token from a file that only the owner can read, then execs
 # the agent. The token never appears in the launchd plist, which is readable
 # by other users on this machine.
 set -eu
 
-ENV_FILE="$HOME/monitor-agent/agent.env"
-[ -f "$ENV_FILE" ] || { echo "missing $ENV_FILE" >&2; exit 1; }
+ENV_FILE="$ROOT/agent.env"
+[ -f "\$ENV_FILE" ] || { echo "missing \$ENV_FILE" >&2; exit 1; }
 # shellcheck disable=SC1090
-. "$ENV_FILE"
+. "\$ENV_FILE"
 
-: "${MONITOR_SERVER:?MONITOR_SERVER is not set in $ENV_FILE}"
-: "${MONITOR_TOKEN:?MONITOR_TOKEN is not set in $ENV_FILE}"
+: "\${MONITOR_SERVER:?MONITOR_SERVER is not set in \$ENV_FILE}"
+: "\${MONITOR_TOKEN:?MONITOR_TOKEN is not set in \$ENV_FILE}"
 
 export MONITOR_SERVER MONITOR_TOKEN
 
-exec "$HOME/monitor-agent/monitor-agent" \
-	--interval "${MONITOR_INTERVAL:-10}" \
-	${MONITOR_IFACE:+--iface "$MONITOR_IFACE"}
+exec "$ROOT/monitor-agent" \\
+	--interval "\${MONITOR_INTERVAL:-10}" \\
+	\${MONITOR_IFACE:+--iface "\$MONITOR_IFACE"}
 RUN
 chmod 0755 "$STAGE/run.sh"
 
