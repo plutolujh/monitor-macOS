@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      # The release profile aborts on panic, so a failed unwrap takes the whole
+      # agent down until launchd restarts it: use ?, or expect("why this cannot
+      # fail"). clippy.toml allows unwrap in tests, where a panic is the
+      # assertion.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
