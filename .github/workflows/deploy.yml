@@ -1,8 +1,9 @@
 name: Deploy monitor hub to VPS
 
+# A push does not deploy. This job replaces the hub binary on the host the
+# monitoring runs on and restarts the service, which is not something a commit
+# should do on its own; it is started by hand, when the change is one to ship.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
