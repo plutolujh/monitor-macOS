@@ -935,6 +935,11 @@ async fn serve(listener: tokio::net::TcpListener, router: Router) {
 /// How long the peer's receive window may stay shut, or data go unacknowledged,
 /// before the kernel drops the connection. The push stream gives up on a send
 /// after 10 s of its own; this bounds the rest.
+///
+/// The socket option it bounds is Linux's alone, so the constant is built
+/// only where it is used: on a system without it the constant would be dead
+/// code, and the build denies warnings.
+#[cfg(target_os = "linux")]
 const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long a stop waits for in-flight requests.

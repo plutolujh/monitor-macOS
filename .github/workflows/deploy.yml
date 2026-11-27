@@ -14,7 +14,6 @@ jobs:
   deploy:
     name: Build and deploy to VPS
     runs-on: ubuntu-latest
-    environment: env
     timeout-minutes: 45
 
     env:
