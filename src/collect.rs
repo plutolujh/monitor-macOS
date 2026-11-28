@@ -438,9 +438,9 @@ fn swap_usage() -> (u64, u64) {
 /// The filesystems to count, and their use.
 ///
 /// macOS keeps its volumes under `/Volumes` and the root under `/`. A mounted
-/// disk image under `/Volumes` counts as its own disk, which is what a user
-/// would expect, but an APFS container inside the root volume does not: the
-/// root's `df` already includes it.
+/// disk under `/Volumes` counts as its own disk, which is what a user would
+/// expect. The volumes APFS mounts inside the root volume do not: they share
+/// one container, and the container's capacity is what the root reports.
 fn volumes() -> Vec<String> {
     let mut out = vec!["/".to_owned()];
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
@@ -458,7 +458,16 @@ fn volumes() -> Vec<String> {
     out
 }
 
-fn statvfs(path: &str) -> Option<(u64, u64)> {
+/// One filesystem's capacity and use, and the device it lives on.
+struct Disk {
+    /// The device the filesystem is on, `/dev/disk3s1s1` for one. Two paths
+    /// on one device are one disk.
+    device: String,
+    total: u64,
+    used: u64,
+}
+
+fn statvfs(path: &str) -> Option<Disk> {
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
     let c = std::ffi::CString::new(path).ok()?;
     // SAFETY: `buf` is a valid writable `statfs`, and `c` is a valid
@@ -467,23 +476,39 @@ fn statvfs(path: &str) -> Option<(u64, u64)> {
     if rc != 0 {
         return None;
     }
+    // macOS implements statvfs with statfs(2), whose f_bsize is the fragment
+    // size the blocks are counted in -- 4096 on APFS.
     let bs = if buf.f_bsize > 0 { buf.f_bsize as u64 } else { 4096 };
     let total = (buf.f_blocks as u64).saturating_mul(bs);
-    // f_bavail is what an unprivileged user can use; f_bfree includes the
-    // root reserve, which is never available to the user.
-    let avail = (buf.f_bavail as u64).saturating_mul(bs);
-    Some((total, total.saturating_sub(avail)))
+    // f_bfree is what df's "Used" column is total minus. f_bavail leaves out
+    // the root reserve, which APFS does not have and other filesystems do.
+    let free = (buf.f_bfree as u64).saturating_mul(bs);
+    // SAFETY: the kernel filled f_mntfromname with a NUL-terminated string.
+    let device =
+        unsafe { std::ffi::CStr::from_ptr(buf.f_mntfromname.as_ptr()) }.to_string_lossy().into_owned();
+    Some(Disk { device, total, used: total.saturating_sub(free) })
+}
+
+/// The disks the paths name, one entry per device.
+///
+/// Two paths on one device are one disk: `/Volumes/Macintosh HD` is a link to
+/// `/`, and counting both reported the root disk at twice its size.
+fn disks(paths: &[String]) -> Vec<Disk> {
+    let mut out: Vec<Disk> = Vec::new();
+    for p in paths {
+        let Some(disk) = statvfs(p) else { continue };
+        if out.iter().any(|seen| seen.device == disk.device) {
+            continue;
+        }
+        out.push(disk);
+    }
+    out
 }
 
 fn disk_totals() -> (u64, u64) {
-    let mut total = 0u64;
-    let mut used = 0u64;
-    for v in volumes() {
-        let Some((t, u)) = statvfs(&v) else { continue };
-        total = total.saturating_add(t);
-        used = used.saturating_add(u);
-    }
-    (total, used)
+    disks(&volumes())
+        .iter()
+        .fold((0u64, 0u64), |(total, used), d| (total.saturating_add(d.total), used.saturating_add(d.used)))
 }
 
 fn disk_total() -> u64 {
@@ -803,6 +828,39 @@ mod collect_tests {
         assert_eq!(caps[0].1, m.mem_total);
         assert_eq!(caps[1].1, m.swap_total);
         assert_eq!(caps[2].1, m.disk_total);
+    }
+
+    /// The root disk must be counted once, however many paths lead to it.
+    ///
+    /// `/Volumes/Macintosh HD` is a link to `/`, and the two stat to one
+    /// device. Counting both reported the disk at twice its size, which is
+    /// what the panel showed.
+    #[test]
+    fn a_disk_reachable_by_two_paths_is_counted_once() {
+        let root = vec!["/".to_owned()];
+        let both = vec!["/".to_owned(), "/Volumes/Macintosh HD".to_owned()];
+        let once = disks(&root);
+        let twice = disks(&both);
+        assert_eq!(once.len(), 1, "the root filesystem is one disk");
+        assert_eq!(twice.len(), once.len(), "two paths on one device are one disk");
+        assert_eq!(twice[0].total, once[0].total, "the disk is not counted twice over");
+    }
+
+    /// The reported capacity must be the one the filesystem states, not twice
+    /// it and not a multiple of the block size.
+    #[test]
+    fn the_reported_disk_is_the_one_the_kernel_states() {
+        let Some(root) = statvfs("/") else { return };
+        let (total, used) = disk_totals();
+        assert!(total >= root.total, "the root disk is counted at least once");
+        assert!(used <= total, "a disk cannot be used beyond its size");
+        // The root disk alone must account for all of it, unless another disk
+        // is attached; twice the root would mean it was counted twice.
+        assert!(
+            total < root.total * 2,
+            "the root disk is counted more than once: {total} against {}",
+            root.total
+        );
     }
 
     /// The lifetime byte counters must be the interface's own, read from the
